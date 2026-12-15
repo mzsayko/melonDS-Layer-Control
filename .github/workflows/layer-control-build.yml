@@ -33,6 +33,12 @@ jobs:
             "ndk;28.0.13004108" \
             "cmake;3.22.1"
 
+      - name: Apply Layer Control patches
+        run: |
+          git apply melonds-android-app.patch
+          cd melonDS-android-lib
+          git apply ../melonDS-android-lib.patch
+
       - name: Build APK
         run: |
           chmod +x ./gradlew
@@ -44,4 +50,5 @@ jobs:
           name: melonDS-Layer-Control-test
           path: app/build/outputs/apk/gitHubProd/debug/*.apk
           if-no-files-found: error
-          
+concurrency:
+  
