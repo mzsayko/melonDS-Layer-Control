@@ -1,0 +1,750 @@
+diff --git a/app/src/main/cpp/MelonDS.cpp b/app/src/main/cpp/MelonDS.cpp
+index 90a36ea..747492d 100644
+--- a/app/src/main/cpp/MelonDS.cpp
++++ b/app/src/main/cpp/MelonDS.cpp
+@@ -355,6 +355,12 @@ namespace MelonDSAndroid
+         return instance->getRewindWindow();
+     }
+ 
++    void setHiddenLayers(u32 mask)
++    {
++        if (instance)
++            instance->setHiddenLayers(mask);
++    }
++
+     bool takeScreenshot()
+     {
+         if (instance)
+diff --git a/app/src/main/cpp/MelonDS.h b/app/src/main/cpp/MelonDS.h
+index fd2d8cf..f277ec6 100644
+--- a/app/src/main/cpp/MelonDS.h
++++ b/app/src/main/cpp/MelonDS.h
+@@ -70,6 +70,7 @@ namespace MelonDSAndroid {
+     extern bool loadRewindState(melonDS::RewindSaveState rewindSaveState);
+     extern RewindWindow getRewindWindow();
+     extern bool takeScreenshot();
++    extern void setHiddenLayers(u32 mask);
+     extern void stop();
+     extern void cleanup();
+ }
+diff --git a/app/src/main/cpp/MelonDSAndroidJNI.cpp b/app/src/main/cpp/MelonDSAndroidJNI.cpp
+index 85f64b4..8dc5614 100644
+--- a/app/src/main/cpp/MelonDSAndroidJNI.cpp
++++ b/app/src/main/cpp/MelonDSAndroidJNI.cpp
+@@ -512,6 +512,12 @@ Java_me_magnum_melonds_MelonEmulator_takeScreenshot(JNIEnv* env, jobject thiz)
+     return MelonDSAndroid::takeScreenshot();
+ }
+ 
++JNIEXPORT void JNICALL
++Java_me_magnum_melonds_MelonEmulator_setHiddenLayers(JNIEnv* env, jobject thiz, jint mask)
++{
++    MelonDSAndroid::setHiddenLayers((u32) mask);
++}
++
+ JNIEXPORT void JNICALL
+ Java_me_magnum_melonds_MelonEmulator_setFastForwardEnabled(JNIEnv* env, jobject thiz, jboolean enabled)
+ {
+diff --git a/app/src/main/cpp/MelonInstance.cpp b/app/src/main/cpp/MelonInstance.cpp
+index 7bad095..cc3ff48 100644
+--- a/app/src/main/cpp/MelonInstance.cpp
++++ b/app/src/main/cpp/MelonInstance.cpp
+@@ -489,6 +489,13 @@ void MelonInstance::setAudioOutputSkew(double skew)
+     nds->SPU.SetOutputSkew(skew);
+ }
+ 
++void MelonInstance::setHiddenLayers(u32 mask)
++{
++    // bits 0-4: Main GPU (BG0-3, OBJ); bits 5-9: Sub GPU (BG0-3, OBJ)
++    nds->GPU.GPU2D_A.HiddenLayers.store(mask & 0x1F, std::memory_order_relaxed);
++    nds->GPU.GPU2D_B.HiddenLayers.store((mask >> 5) & 0x1F, std::memory_order_relaxed);
++}
++
+ bool MelonInstance::takeScreenshot()
+ {
+     return screenshotRenderer->takeScreenshot();
+diff --git a/app/src/main/cpp/MelonInstance.h b/app/src/main/cpp/MelonInstance.h
+index ffca758..f69d801 100644
+--- a/app/src/main/cpp/MelonInstance.h
++++ b/app/src/main/cpp/MelonInstance.h
+@@ -51,6 +51,7 @@ public:
+     int readAudioOutput(s16* buffer, int length);
+     void setAudioOutputSkew(double skew);
+     bool takeScreenshot();
++    void setHiddenLayers(u32 mask);
+     void loadCheats(std::list<Cheat> cheats);
+     int sendNetPacket(u8* data, int length);
+     int receiveNetPacket(u8* data);
+diff --git a/app/src/main/cpp/renderer/ScreenshotRenderer.cpp b/app/src/main/cpp/renderer/ScreenshotRenderer.cpp
+index 4b88a94..2bd7a72 100644
+--- a/app/src/main/cpp/renderer/ScreenshotRenderer.cpp
++++ b/app/src/main/cpp/renderer/ScreenshotRenderer.cpp
+@@ -1,6 +1,7 @@
+ #include "ScreenshotRenderer.h"
+ #include "MelonLog.h"
+ #include "GPU.h"
++#include <chrono>
+ 
+ namespace MelonDSAndroid
+ {
+@@ -75,9 +76,11 @@ bool ScreenshotRenderer::takeScreenshot()
+     std::unique_lock lock(screenshotMutex);
+ 
+     screenshotRequested = true;
+-    screenshotCondition.wait(lock);
++    const bool ready = screenshotCondition.wait_for(lock, std::chrono::seconds(3), [this] { return !screenshotRequested || stopped; });
++    if (!ready)
++        screenshotRequested = false;
+ 
+-    return !stopped;
++    return ready && !stopped;
+ }
+ 
+ bool ScreenshotRenderer::isScreenshotPending()
+diff --git a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt b/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
+index 8ebff73..2290116 100644
+--- a/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
++++ b/app/src/main/java/me/magnum/melonds/MelonEmulator.kt
+@@ -131,6 +131,9 @@ object MelonEmulator {
+ 
+     external fun takeScreenshot(): Boolean
+ 
++    /** Bitmask of hidden layers: bits 0-4 = Main BG0-3/OBJ, bits 5-9 = Sub BG0-3/OBJ. */
++    external fun setHiddenLayers(mask: Int)
++
+     external fun setFastForwardEnabled(enabled: Boolean)
+ 
+     external fun setMicrophoneEnabled(enabled: Boolean)
+diff --git a/app/src/main/java/me/magnum/melonds/common/runtime/ScreenshotFrameBufferProvider.kt b/app/src/main/java/me/magnum/melonds/common/runtime/ScreenshotFrameBufferProvider.kt
+index cc6851c..b9b9d2f 100644
+--- a/app/src/main/java/me/magnum/melonds/common/runtime/ScreenshotFrameBufferProvider.kt
++++ b/app/src/main/java/me/magnum/melonds/common/runtime/ScreenshotFrameBufferProvider.kt
+@@ -20,17 +20,16 @@ class ScreenshotFrameBufferProvider {
+     fun getScreenshot(): Bitmap {
+         val frameBuffer = ensureBufferIsReady()
+ 
+-        return Bitmap.createBitmap(SCREEN_WIDTH, SCREEN_HEIGHT, Bitmap.Config.ARGB_8888).apply {
+-            for (x in 0 until SCREEN_WIDTH) {
+-                for (y in 0 until SCREEN_HEIGHT) {
+-                    val pixelPosition = (y * SCREEN_WIDTH + x) * 4
+-                    // There's no need to do a manual pixel format conversion. Since getInt() uses the buffer's byte order, which is little endian, it will automatically
+-                    // convert the internal BGRA format into the ARGB format, which is what we need to build the bitmap
+-                    val argbPixel = frameBuffer.getInt(pixelPosition)
+-                    setPixel(x, y, argbPixel)
+-                }
+-            }
++        // There's no need to do a manual pixel format conversion. Since the int view uses the buffer's byte order, which is little endian, it will automatically
++        // convert the internal BGRA format into the ARGB format, which is what we need to build the bitmap
++        val pixels = IntArray(SCREEN_WIDTH * SCREEN_HEIGHT)
++        frameBuffer.position(0)
++        frameBuffer.asIntBuffer().get(pixels)
++        for (i in pixels.indices) {
++            pixels[i] = pixels[i] or 0xFF000000.toInt()
+         }
++
++        return Bitmap.createBitmap(pixels, SCREEN_WIDTH, SCREEN_HEIGHT, Bitmap.Config.ARGB_8888)
+     }
+ 
+     fun clearBuffer() {
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorActivity.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorActivity.kt
+index d5b8e4b..5eb665b 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorActivity.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorActivity.kt
+@@ -90,6 +90,9 @@ import me.magnum.melonds.ui.emulator.model.LaunchArgs
+ import me.magnum.melonds.ui.emulator.model.PauseMenu
+ import me.magnum.melonds.ui.emulator.model.RAEventUi
+ import me.magnum.melonds.ui.emulator.model.RewindWindowState
++import me.magnum.melonds.ui.emulator.floating.FloatingMenuState
++import me.magnum.melonds.ui.emulator.floating.FloatingToolsMenu
++import me.magnum.melonds.ui.emulator.floating.ScreenshotSaver
+ import me.magnum.melonds.ui.emulator.model.RumbleEvent
+ import me.magnum.melonds.ui.emulator.model.RuntimeInputLayoutConfiguration
+ import me.magnum.melonds.ui.emulator.model.ToastEvent
+@@ -267,6 +270,8 @@ class EmulatorActivity : AppCompatActivity() {
+         }
+     }
+ 
++    private val floatingMenuPrefs by lazy { getSharedPreferences("floating_menu", MODE_PRIVATE) }
++    private val floatingMenuState = FloatingMenuState()
+     private val rewindWindowState = mutableStateOf<RewindWindowState>(RewindWindowState.Hidden)
+     private val showAchievementList = mutableStateOf(false)
+     private val showPendingSubmissionsDialog = mutableStateOf(false)
+@@ -351,8 +356,27 @@ class EmulatorActivity : AppCompatActivity() {
+         updateOrientation(resources.configuration)
+         disableScreenTimeOut()
+ 
++        loadFloatingMenuState()
++
+         binding.layoutCompose.setContent {
+             MelonTheme {
++                FloatingToolsMenu(
++                    state = floatingMenuState,
++                    onScreenshot = ::takeNativeScreenshot,
++                    onTogglePause = { setQuickPaused(!floatingMenuState.paused) },
++                    onToggleFastForward = {
++                        frontendInputHandler.onFastForwardPressed()
++                        floatingMenuState.fastForward = frontendInputHandler.fastForwardEnabled
++                    },
++                    onRewind = {
++                        // Opening the rewind window pauses the emulator itself and is tracked as its own overlay
++                        setQuickPaused(false)
++                        viewModel.onOpenRewind()
++                    },
++                    onLayersChanged = { MelonEmulator.setHiddenLayers(it) },
++                    onStateChangedByUser = ::saveFloatingMenuState,
++                )
++
+                 val achievementsViewModel = viewModels<EmulatorRetroAchievementsViewModel>().value
+ 
+                 LaunchedEffect(Unit) {
+@@ -481,6 +505,8 @@ class EmulatorActivity : AppCompatActivity() {
+                         ToastEvent.CannotSaveStateWhenRunningFirmware -> R.string.save_states_not_supported to Toast.LENGTH_LONG
+                         ToastEvent.CannotSwitchRetroAchievementsMode -> R.string.retro_achievements_relaunch_to_apply_settings to Toast.LENGTH_LONG
+                         ToastEvent.GbaModeNotSupported -> R.string.emulator_stop_gba_mode_unsupported to Toast.LENGTH_SHORT
++                        ToastEvent.ScreenshotSaved -> R.string.screenshot_saved to Toast.LENGTH_SHORT
++                        ToastEvent.ScreenshotFailed -> R.string.screenshot_failed to Toast.LENGTH_SHORT
+                         ToastEvent.InternalError -> R.string.emulator_stop_internal_error to Toast.LENGTH_LONG
+                     }
+ 
+@@ -507,6 +533,11 @@ class EmulatorActivity : AppCompatActivity() {
+                             settingsLauncher.launch(settingsIntent)
+                         }
+                         is EmulatorUiEvent.ShowPauseMenu -> showPauseMenu(it.pauseMenu)
++                        is EmulatorUiEvent.ShowFloatingMenu -> {
++                            floatingMenuState.visible = true
++                            floatingMenuState.minimized = false
++                            saveFloatingMenuState()
++                        }
+                         is EmulatorUiEvent.ShowRewindWindow -> showRewindWindow(it.rewindWindow, it.windowPosition)
+                         is EmulatorUiEvent.ShowRomSaveStates -> {
+                             showSaveStateSlotsDialog(it.saveStates) { slot ->
+@@ -704,6 +735,10 @@ class EmulatorActivity : AppCompatActivity() {
+                     .setMessage(getString(R.string.message_stop_emulation))
+                     .setPositiveButton(R.string.ok) { _, _ ->
+                         setIntent(intent)
++                        // A new game starts with every layer visible and no quick pause
++                        floatingMenuState.hiddenLayers = 0
++                        floatingMenuState.paused = false
++                        activeOverlays.removeActiveOverlay(EmulatorOverlay.QUICK_PAUSE)
+                         viewModel.relaunchWithNewArgs(launchArgs)
+                     }
+                     .setNegativeButton(R.string.no) { dialog, _ ->
+@@ -853,6 +888,46 @@ class EmulatorActivity : AppCompatActivity() {
+         nativeInputListener = InputProcessor(controllerConfiguration, melonTouchHandler, frontendInputHandler)
+     }
+ 
++    private fun loadFloatingMenuState() {
++        floatingMenuState.visible = floatingMenuPrefs.getBoolean("visible", true)
++        floatingMenuState.minimized = floatingMenuPrefs.getBoolean("minimized", true)
++        floatingMenuState.offsetX = floatingMenuPrefs.getFloat("x", floatingMenuState.offsetX)
++        floatingMenuState.offsetY = floatingMenuPrefs.getFloat("y", floatingMenuState.offsetY)
++    }
++
++    private fun saveFloatingMenuState() {
++        floatingMenuPrefs.edit()
++            .putBoolean("visible", floatingMenuState.visible)
++            .putBoolean("minimized", floatingMenuState.minimized)
++            .putFloat("x", floatingMenuState.offsetX)
++            .putFloat("y", floatingMenuState.offsetY)
++            .apply()
++    }
++
++    private fun setQuickPaused(paused: Boolean) {
++        if (floatingMenuState.paused == paused) return
++        floatingMenuState.paused = paused
++        if (paused) {
++            activeOverlays.addActiveOverlay(EmulatorOverlay.QUICK_PAUSE)
++            viewModel.pauseEmulator(false)
++        } else {
++            activeOverlays.removeActiveOverlay(EmulatorOverlay.QUICK_PAUSE)
++            viewModel.resumeEmulator()
++        }
++    }
++
++    private fun takeNativeScreenshot() {
++        lifecycleScope.launch {
++            val bitmap = viewModel.captureNativeScreenshot(floatingMenuState.paused)
++            val saved = bitmap != null && ScreenshotSaver.save(applicationContext, bitmap, viewModel.getRunningRomName())
++            Toast.makeText(
++                this@EmulatorActivity,
++                if (saved) R.string.screenshot_saved else R.string.screenshot_failed,
++                Toast.LENGTH_SHORT
++            ).show()
++        }
++    }
++
+     private fun handleBackPressed() {
+         viewModel.pauseEmulator(true)
+     }
+@@ -862,6 +937,10 @@ class EmulatorActivity : AppCompatActivity() {
+             getString(pauseMenu.options[it].textResource)
+         }
+ 
++        if (floatingMenuState.paused) {
++            floatingMenuState.paused = false
++            activeOverlays.removeActiveOverlay(EmulatorOverlay.QUICK_PAUSE)
++        }
+         activeOverlays.addActiveOverlay(EmulatorOverlay.PAUSE_MENU)
+         AlertDialog.Builder(this)
+                 .setTitle(R.string.pause)
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
+index 960d29f..c4f88e7 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/EmulatorViewModel.kt
+@@ -1,5 +1,6 @@
+ package me.magnum.melonds.ui.emulator
+ 
++import android.graphics.Bitmap
+ import android.net.Uri
+ import android.util.Log
+ import androidx.lifecycle.SavedStateHandle
+@@ -453,6 +454,7 @@ class EmulatorViewModel @Inject constructor(
+                         }
+                     }
+                     RomPauseMenuOption.VIEW_ACHIEVEMENTS -> _uiEvent.tryEmit(EmulatorUiEvent.ShowAchievementList)
++                    RomPauseMenuOption.SHOW_FLOATING_MENU -> _uiEvent.tryEmit(EmulatorUiEvent.ShowFloatingMenu)
+                     RomPauseMenuOption.RESET -> resetEmulator()
+                     RomPauseMenuOption.EXIT -> exitEmulator(force = false)
+                 }
+@@ -460,6 +462,7 @@ class EmulatorViewModel @Inject constructor(
+             is FirmwarePauseMenuOption -> {
+                 when (option) {
+                     FirmwarePauseMenuOption.SETTINGS -> _uiEvent.tryEmit(EmulatorUiEvent.OpenScreen.SettingsScreen)
++                    FirmwarePauseMenuOption.SHOW_FLOATING_MENU -> _uiEvent.tryEmit(EmulatorUiEvent.ShowFloatingMenu)
+                     FirmwarePauseMenuOption.RESET -> resetEmulator()
+                     FirmwarePauseMenuOption.EXIT -> {
+                         emulatorManager.stopEmulator()
+@@ -470,6 +473,24 @@ class EmulatorViewModel @Inject constructor(
+         }
+     }
+ 
++    /**
++     * Captures the current frame at the DS native resolution (256x384, both screens stacked). If the emulator is paused it is resumed just long enough
++     * for one frame to be rendered (the screenshot is produced by the render thread) and then paused again.
++     */
++    suspend fun captureNativeScreenshot(emulatorIsPaused: Boolean): Bitmap? {
++        if (emulatorIsPaused) emulatorManager.resumeEmulator()
++        val captured = try {
++            emulatorManager.takeScreenshot()
++        } finally {
++            if (emulatorIsPaused) emulatorManager.pauseEmulator()
++        }
++        return if (captured) withContext(Dispatchers.Default) { screenshotFrameBufferProvider.getScreenshot() } else null
++    }
++
++    fun getRunningRomName(): String? {
++        return (_emulatorState.value as? EmulatorState.RunningRom)?.rom?.name
++    }
++
+     fun onOpenRewind() {
+         if (!settingsRepository.isRewindEnabled()) {
+             _toastEvent.tryEmit(ToastEvent.RewindNotEnabled)
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/firmware/FirmwarePauseMenuOption.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/firmware/FirmwarePauseMenuOption.kt
+index 309fe99..6c21c06 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/firmware/FirmwarePauseMenuOption.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/firmware/FirmwarePauseMenuOption.kt
+@@ -5,6 +5,7 @@ import me.magnum.melonds.ui.emulator.PauseMenuOption
+ 
+ enum class FirmwarePauseMenuOption(override val textResource: Int) : PauseMenuOption {
+     SETTINGS(R.string.settings),
++    SHOW_FLOATING_MENU(R.string.floating_menu_show),
+     RESET(R.string.reset),
+     EXIT(R.string.exit)
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingMenuState.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingMenuState.kt
+new file mode 100644
+index 0000000..b569060
+--- /dev/null
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingMenuState.kt
+@@ -0,0 +1,38 @@
++package me.magnum.melonds.ui.emulator.floating
++
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableFloatStateOf
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++
++/**
++ * UI state of the floating tools menu. Layer bits follow the native mask: bits 0-4 = Main BG0-3/OBJ, bits 5-9 = Sub BG0-3/OBJ. A set bit means the layer is HIDDEN.
++ */
++class FloatingMenuState(
++    visible: Boolean = true,
++    minimized: Boolean = true,
++    offsetX: Float = 24f,
++    offsetY: Float = 96f,
++) {
++    var visible by mutableStateOf(visible)
++    var minimized by mutableStateOf(minimized)
++    var layersExpanded by mutableStateOf(false)
++    var offsetX by mutableFloatStateOf(offsetX)
++    var offsetY by mutableFloatStateOf(offsetY)
++
++    var paused by mutableStateOf(false)
++    var fastForward by mutableStateOf(false)
++    var hiddenLayers by mutableIntStateOf(0)
++
++    fun isLayerHidden(bit: Int) = (hiddenLayers shr bit) and 1 == 1
++
++    fun toggleLayer(bit: Int) {
++        hiddenLayers = hiddenLayers xor (1 shl bit)
++    }
++
++    companion object {
++        const val LAYER_COUNT = 5
++        const val SUB_OFFSET = 5
++    }
++}
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingToolsMenu.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingToolsMenu.kt
+new file mode 100644
+index 0000000..b5ccd25
+--- /dev/null
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/FloatingToolsMenu.kt
+@@ -0,0 +1,217 @@
++package me.magnum.melonds.ui.emulator.floating
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.gestures.detectDragGestures
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.BoxWithConstraints
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.offset
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.Icon
++import androidx.compose.material.IconButton
++import androidx.compose.material.Text
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.filled.Close
++import androidx.compose.material.icons.filled.DragIndicator
++import androidx.compose.material.icons.filled.FastForward
++import androidx.compose.material.icons.filled.FastRewind
++import androidx.compose.material.icons.filled.Layers
++import androidx.compose.material.icons.filled.Pause
++import androidx.compose.material.icons.filled.PhotoCamera
++import androidx.compose.material.icons.filled.PlayArrow
++import androidx.compose.material.icons.filled.Remove
++import androidx.compose.material.icons.filled.VideogameAsset
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.vector.ImageVector
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.platform.LocalDensity
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.IntOffset
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import me.magnum.melonds.R
++import kotlin.math.roundToInt
++
++private val PanelColor = Color(0xCC121212)
++private val ActiveColor = Color(0xFF4FC3F7)
++private val InactiveColor = Color.White
++private val HiddenLayerColor = Color(0xFF8A3B3B)
++
++private val LayerNames = listOf("BG0", "BG1", "BG2", "BG3", "OBJ")
++
++/**
++ * Draggable overlay with screenshot / pause / fast-forward / rewind buttons and the DeSmuME-style layer toggles.
++ * It can be minimized into a small bubble or hidden completely (it can be brought back from the pause menu).
++ */
++@Composable
++fun FloatingToolsMenu(
++    state: FloatingMenuState,
++    onScreenshot: () -> Unit,
++    onTogglePause: () -> Unit,
++    onToggleFastForward: () -> Unit,
++    onRewind: () -> Unit,
++    onLayersChanged: (Int) -> Unit,
++    onStateChangedByUser: () -> Unit,
++) {
++    if (!state.visible) return
++
++    BoxWithConstraints(Modifier.fillMaxSize()) {
++        val density = LocalDensity.current
++        val maxX = with(density) { maxWidth.toPx() }
++        val maxY = with(density) { maxHeight.toPx() }
++        val margin = with(density) { 48.dp.toPx() }
++
++        Box(
++            modifier = Modifier
++                .offset { IntOffset(state.offsetX.roundToInt(), state.offsetY.roundToInt()) }
++                .pointerInput(maxX, maxY) {
++                    detectDragGestures(
++                        onDragEnd = onStateChangedByUser,
++                        onDrag = { change, drag: Offset ->
++                            change.consume()
++                            // Keep at least part of the menu on screen
++                            state.offsetX = (state.offsetX + drag.x).coerceIn(0f, (maxX - margin).coerceAtLeast(0f))
++                            state.offsetY = (state.offsetY + drag.y).coerceIn(0f, (maxY - margin).coerceAtLeast(0f))
++                        },
++                    )
++                }
++        ) {
++            if (state.minimized) {
++                MinimizedBubble(onClick = {
++                    state.minimized = false
++                    onStateChangedByUser()
++                })
++            } else {
++                ExpandedPanel(state, onScreenshot, onTogglePause, onToggleFastForward, onRewind, onLayersChanged, onStateChangedByUser)
++            }
++        }
++    }
++}
++
++@Composable
++private fun MinimizedBubble(onClick: () -> Unit) {
++    Box(
++        modifier = Modifier
++            .size(44.dp)
++            .clip(CircleShape)
++            .background(PanelColor)
++            .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
++            .clickable(onClick = onClick),
++        contentAlignment = Alignment.Center,
++    ) {
++        Icon(Icons.Filled.VideogameAsset, contentDescription = stringResource(R.string.floating_menu_expand), tint = Color.White)
++    }
++}
++
++@Composable
++private fun ExpandedPanel(
++    state: FloatingMenuState,
++    onScreenshot: () -> Unit,
++    onTogglePause: () -> Unit,
++    onToggleFastForward: () -> Unit,
++    onRewind: () -> Unit,
++    onLayersChanged: (Int) -> Unit,
++    onStateChangedByUser: () -> Unit,
++) {
++    Column(
++        modifier = Modifier
++            .clip(RoundedCornerShape(14.dp))
++            .background(PanelColor)
++            .padding(6.dp),
++    ) {
++        Row(verticalAlignment = Alignment.CenterVertically) {
++            Icon(Icons.Filled.DragIndicator, contentDescription = null, tint = Color.White.copy(alpha = 0.6f), modifier = Modifier.padding(horizontal = 4.dp))
++            Box(Modifier.weight(1f))
++            ToolButton(Icons.Filled.Remove, R.string.floating_menu_minimize, InactiveColor) {
++                state.minimized = true
++                onStateChangedByUser()
++            }
++            ToolButton(Icons.Filled.Close, R.string.floating_menu_hide, InactiveColor) {
++                state.visible = false
++                onStateChangedByUser()
++            }
++        }
++        Row {
++            ToolButton(Icons.Filled.PhotoCamera, R.string.floating_menu_screenshot, InactiveColor, onScreenshot)
++            ToolButton(
++                if (state.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
++                if (state.paused) R.string.floating_menu_resume else R.string.floating_menu_pause,
++                if (state.paused) ActiveColor else InactiveColor,
++                onTogglePause,
++            )
++            ToolButton(Icons.Filled.FastForward, R.string.floating_menu_fast_forward, if (state.fastForward) ActiveColor else InactiveColor, onToggleFastForward)
++            ToolButton(Icons.Filled.FastRewind, R.string.floating_menu_rewind, InactiveColor, onRewind)
++            ToolButton(Icons.Filled.Layers, R.string.floating_menu_layers, if (state.layersExpanded || state.hiddenLayers != 0) ActiveColor else InactiveColor) {
++                state.layersExpanded = !state.layersExpanded
++            }
++        }
++        if (state.layersExpanded) {
++            LayersSection(state, onLayersChanged)
++        }
++    }
++}
++
++@Composable
++private fun LayersSection(state: FloatingMenuState, onLayersChanged: (Int) -> Unit) {
++    Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
++        LayerRow(stringResource(R.string.floating_menu_layers_main), 0, state, onLayersChanged)
++        LayerRow(stringResource(R.string.floating_menu_layers_sub), FloatingMenuState.SUB_OFFSET, state, onLayersChanged)
++        Text(
++            text = stringResource(R.string.floating_menu_layers_show_all),
++            color = ActiveColor,
++            fontSize = 12.sp,
++            modifier = Modifier
++                .clickable {
++                    state.hiddenLayers = 0
++                    onLayersChanged(0)
++                }
++                .padding(vertical = 4.dp),
++        )
++    }
++}
++
++@Composable
++private fun LayerRow(title: String, bitOffset: Int, state: FloatingMenuState, onLayersChanged: (Int) -> Unit) {
++    Column {
++        Text(title, color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
++        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
++            LayerNames.forEachIndexed { index, name ->
++                val bit = bitOffset + index
++                val hidden = state.isLayerHidden(bit)
++                Box(
++                    modifier = Modifier
++                        .clip(RoundedCornerShape(6.dp))
++                        .background(if (hidden) HiddenLayerColor else Color.White.copy(alpha = 0.18f))
++                        .clickable {
++                            state.toggleLayer(bit)
++                            onLayersChanged(state.hiddenLayers)
++                        }
++                        .padding(horizontal = 8.dp, vertical = 6.dp),
++                    contentAlignment = Alignment.Center,
++                ) {
++                    Text(name, color = Color.White, fontSize = 12.sp)
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun ToolButton(icon: ImageVector, contentDescription: Int, tint: Color, onClick: () -> Unit) {
++    IconButton(onClick = onClick, modifier = Modifier.size(40.dp)) {
++        Icon(icon, contentDescription = stringResource(contentDescription), tint = tint)
++    }
++}
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/floating/ScreenshotSaver.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/ScreenshotSaver.kt
+new file mode 100644
+index 0000000..22fc260
+--- /dev/null
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/floating/ScreenshotSaver.kt
+@@ -0,0 +1,50 @@
++package me.magnum.melonds.ui.emulator.floating
++
++import android.content.ContentValues
++import android.content.Context
++import android.graphics.Bitmap
++import android.os.Build
++import android.os.Environment
++import android.provider.MediaStore
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.File
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++/** Saves a native-resolution (256x384) screenshot as PNG into Pictures/melonDS. */
++object ScreenshotSaver {
++
++    suspend fun save(context: Context, bitmap: Bitmap, gameName: String?): Boolean = withContext(Dispatchers.IO) {
++        val safeName = (gameName ?: "melonDS").replace(Regex("[^\\p{L}\\p{N} ._-]"), "").trim().ifEmpty { "melonDS" }
++        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
++        val fileName = "$safeName $timestamp.png"
++
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                val values = ContentValues().apply {
++                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
++                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
++                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/melonDS")
++                    put(MediaStore.Images.Media.IS_PENDING, 1)
++                }
++                val resolver = context.contentResolver
++                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@withContext false
++                val written = resolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) } ?: false
++                if (!written) {
++                    resolver.delete(uri, null, null)
++                    return@withContext false
++                }
++                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
++                true
++            } else {
++                // API 24-28: avoid needing storage permissions by using the app's own external pictures directory
++                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "melonDS").apply { mkdirs() }
++                File(dir, fileName).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
++            }
++        } catch (e: Exception) {
++            false
++        }
++    }
++}
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorOverlay.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorOverlay.kt
+index 220d6a9..f5dc9a6 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorOverlay.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorOverlay.kt
+@@ -2,6 +2,7 @@ package me.magnum.melonds.ui.emulator.model
+ 
+ enum class EmulatorOverlay {
+     PAUSE_MENU,
++    QUICK_PAUSE,
+     REWIND_WINDOW,
+     SAVE_STATES_DIALOG,
+     ROM_LOAD_ERROR_DIALOG,
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorUiEvent.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorUiEvent.kt
+index 084098a..20c6116 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorUiEvent.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/model/EmulatorUiEvent.kt
+@@ -11,6 +11,7 @@ sealed class EmulatorUiEvent {
+         data class CheatsScreen(val romInfo: RomInfo) : OpenScreen()
+     }
+     data class ShowPauseMenu(val pauseMenu: PauseMenu) : EmulatorUiEvent()
++    data object ShowFloatingMenu : EmulatorUiEvent()
+     data class ShowRewindWindow(val rewindWindow: RewindWindow, val windowPosition: RewindWindowPosition) : EmulatorUiEvent()
+     data class ShowRomSaveStates(val saveStates: List<SaveStateSlot>, val reason: Reason) : EmulatorUiEvent() {
+         enum class Reason {
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/model/ToastEvent.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/model/ToastEvent.kt
+index 4c9957d..1721c76 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/model/ToastEvent.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/model/ToastEvent.kt
+@@ -14,5 +14,7 @@ sealed class ToastEvent {
+     data object CannotLoadStateWhenRunningFirmware : ToastEvent()
+     data object CannotSwitchRetroAchievementsMode : ToastEvent()
+     data object GbaModeNotSupported : ToastEvent()
++    data object ScreenshotSaved : ToastEvent()
++    data object ScreenshotFailed : ToastEvent()
+     data object InternalError : ToastEvent()
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/me/magnum/melonds/ui/emulator/rom/RomPauseMenuOption.kt b/app/src/main/java/me/magnum/melonds/ui/emulator/rom/RomPauseMenuOption.kt
+index ea39548..e2bd0fc 100644
+--- a/app/src/main/java/me/magnum/melonds/ui/emulator/rom/RomPauseMenuOption.kt
++++ b/app/src/main/java/me/magnum/melonds/ui/emulator/rom/RomPauseMenuOption.kt
+@@ -10,6 +10,7 @@ enum class RomPauseMenuOption(override val textResource: Int) : PauseMenuOption
+     REWIND(R.string.rewind),
+     CHEATS(R.string.cheats),
+     VIEW_ACHIEVEMENTS(R.string.achievements),
++    SHOW_FLOATING_MENU(R.string.floating_menu_show),
+     RESET(R.string.reset),
+     EXIT(R.string.exit)
+ }
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 1cff217..f86d5a7 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -657,4 +657,19 @@
+     <string name="multiplayer_error_discovery_failed">Discovery failed</string>
+     <string name="multiplayer_error_lan_init_failed">Failed to initialize LAN session</string>
+     <string name="multiplayer_error_permission_denied">Required permissions not granted</string>
++    <string name="floating_menu_show">Show floating menu</string>
++    <string name="floating_menu_minimize">Minimize menu</string>
++    <string name="floating_menu_expand">Expand menu</string>
++    <string name="floating_menu_hide">Hide menu</string>
++    <string name="floating_menu_screenshot">Screenshot</string>
++    <string name="floating_menu_pause">Pause</string>
++    <string name="floating_menu_resume">Resume</string>
++    <string name="floating_menu_fast_forward">Fast-forward</string>
++    <string name="floating_menu_rewind">Rewind</string>
++    <string name="floating_menu_layers">Layers</string>
++    <string name="floating_menu_layers_main">Main GPU</string>
++    <string name="floating_menu_layers_sub">Sub GPU</string>
++    <string name="floating_menu_layers_show_all">Show all</string>
++    <string name="screenshot_saved">Screenshot saved to Pictures/melonDS</string>
++    <string name="screenshot_failed">Failed to save screenshot</string>
+ </resources>
