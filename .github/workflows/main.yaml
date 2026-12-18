@@ -52,6 +52,12 @@ jobs:
           sdkmanager --install "ndk;28.0.13004108"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
+      - name: Apply GPU layer-control patch
+        run: |
+          git apply --check melonDS-android-lib.patch
+          (cd melonDS-android-lib && git apply --check ../melonDS-android-lib.patch)
+          (cd melonDS-android-lib && git apply ../melonDS-android-lib.patch)
+
       - name: Build installable debug APK
         run: |
           chmod +x ./gradlew
