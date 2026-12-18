@@ -52,8 +52,10 @@ jobs:
           sdkmanager --install "ndk;28.0.13004108"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
-      - name: Apply GPU layer-control patch
+      - name: Apply application and GPU patches
         run: |
+          git apply --check melonds-android-app.patch
+          git apply melonds-android-app.patch
           (cd melonDS-android-lib && git apply --check ../melonDS-android-lib.patch)
           (cd melonDS-android-lib && git apply ../melonDS-android-lib.patch)
 
