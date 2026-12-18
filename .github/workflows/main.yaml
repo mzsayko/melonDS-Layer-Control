@@ -54,7 +54,6 @@ jobs:
 
       - name: Apply GPU layer-control patch
         run: |
-          git apply --check melonDS-android-lib.patch
           (cd melonDS-android-lib && git apply --check ../melonDS-android-lib.patch)
           (cd melonDS-android-lib && git apply ../melonDS-android-lib.patch)
 
