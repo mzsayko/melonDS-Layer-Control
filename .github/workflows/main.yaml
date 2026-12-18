@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -52,40 +52,14 @@ jobs:
           sdkmanager --install "ndk;28.0.13004108"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.0.13004108" >> "$GITHUB_ENV"
 
-      - name: Build melonDS Android
-        env:
-          MELONDS_KEYSTORE: ${{ secrets.MELONDS_KEYSTORE }}
-          MELONDS_KEYSTORE_PASSWORD: ${{ secrets.MELONDS_KEYSTORE_PASSWORD }}
+      - name: Build installable debug APK
         run: |
-          COMMIT=$(git rev-parse --short HEAD)
-          git config user.name "${GITHUB_ACTOR}"
-          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-          sed -i -e 's/\(versionName = "\)\(.*\)\("\)/\1\2 ('"$COMMIT"')\3/g' buildSrc/src/main/kotlin/AppConfig.kt
-          echo "$MELONDS_KEYSTORE" | base64 -d > "${{ runner.workspace }}/keystore.jks"
-          echo "MELONDS_KEYSTORE=${{ runner.workspace }}/keystore.jks" >> local.properties
-          echo "MELONDS_KEYSTORE_PASSWORD=$MELONDS_KEYSTORE_PASSWORD" >> local.properties
-          echo "MELONDS_KEY_ALIAS=melonds" >> local.properties
-          echo "MELONDS_KEY_PASSWORD=$MELONDS_KEYSTORE_PASSWORD" >> local.properties
           chmod +x ./gradlew
-          ./gradlew :app:assembleGitHubNightlyRelease
-          git tag -m "Nightly Release" -f -a nightly-release
-          git push -f origin refs/tags/nightly-release
+          ./gradlew :app:assembleGitHubNightlyDebug
 
-      - name: Update GitHub Nightly Release
-        uses: ncipollo/release-action@v1
-        with:
-          allowUpdates: true
-          prerelease: true
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag: nightly-release
-          name: 'Nightly Build'
-          body: 'The current nightly build. Whenever new changes are pushed, you can find the latest build here. You can keep this installation alongside your main one.'
-          artifacts: app/build/outputs/apk/gitHubNightly/release/app-gitHub-nightly-release.apk
-          artifactContentType: application/vnd.android.package-archive
-
-      - name: Upload Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: melonDS-android
-          path: app/build/outputs/apk/gitHubNightly/release/app-gitHub-nightly-release.apk
+          name: melonDS-Layer-Control-debug
+          path: app/build/outputs/apk/gitHubNightly/debug/*.apk
           if-no-files-found: error
