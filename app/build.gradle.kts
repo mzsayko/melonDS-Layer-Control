@@ -57,6 +57,12 @@ android {
         }
         getByName("debug") {
             applicationIdSuffix = ".dev"
+            // Keep the Android app debuggable, but compile the emulator core with native Release optimizations.
+            externalNativeBuild {
+                cmake {
+                    arguments("-DCMAKE_BUILD_TYPE=Release")
+                }
+            }
         }
     }
 
