@@ -1,0 +1,43 @@
+diff --git a/src/GPU2D.h b/src/GPU2D.h
+index 4d6e55d..114f830 100644
+--- a/src/GPU2D.h
++++ b/src/GPU2D.h
+@@ -19,6 +19,7 @@
+ #ifndef GPU2D_H
+ #define GPU2D_H
+ 
++#include <atomic>
+ #include "types.h"
+ #include "Savestate.h"
+ 
+@@ -81,6 +82,10 @@ public:
+     u32 Num;
+     bool Enabled;
+ 
++    // Frontend-controlled layer visibility (DeSmuME-style "View Layers").
++    // Bit 0-3: BG0-BG3, bit 4: OBJ. A set bit HIDES the layer. Not part of savestates.
++    std::atomic<u32> HiddenLayers {0};
++
+     u16 DispFIFO[16];
+     u32 DispFIFOReadPtr;
+     u32 DispFIFOWritePtr;
+diff --git a/src/GPU2D_Soft.cpp b/src/GPU2D_Soft.cpp
+index 2f8afcb..eead195 100644
+--- a/src/GPU2D_Soft.cpp
++++ b/src/GPU2D_Soft.cpp
+@@ -171,7 +171,14 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
+     dispmode &= (CurUnit->Num ? 0x1 : 0x3);
+ 
+     // always render regular graphics
+-    DrawScanline_BGOBJ(line);
++    {
++        // Hide user-disabled layers by masking the BG/OBJ enable bits (8-12) for this scanline only.
++        // Sprites are still parsed (so the OBJ window keeps working), they just aren't composited.
++        const u32 savedDispCnt = CurUnit->DispCnt;
++        CurUnit->DispCnt &= ~((CurUnit->HiddenLayers.load(std::memory_order_relaxed) & 0x1F) << 8);
++        DrawScanline_BGOBJ(line);
++        CurUnit->DispCnt = savedDispCnt;
++    }
+     CurUnit->UpdateMosaicCounters(line);
+ 
+     switch (dispmode)
